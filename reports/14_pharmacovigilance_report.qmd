@@ -1,0 +1,410 @@
+---
+title: "Post-Marketing Drug Safety Surveillance Using FDA FAERS"
+subtitle: "A Reproducible Disproportionality Analysis and Sensitivity Assessment of the 2026 Q3 Extract"
+author: "Ruslan Kurmashev, MD, MSc"
+date: 2026-12-16
+lang: en
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    theme: cosmo
+    code-fold: true
+    code-tools: false
+    embed-resources: true
+    fig-width: 9
+    fig-height: 4.5
+execute:
+  echo: false
+  warning: false
+  message: false
+  error: false
+  cache: false
+---
+
+```{r}
+#| label: setup
+# Locate the project from either reports/ or the project root.
+root <- normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+while (!file.exists(file.path(root, "FDA-Pharmacovigilance.Rproj"))) {
+  parent <- dirname(root)
+  if (identical(parent, root)) stop("Project root not found. Open FDA-Pharmacovigilance.Rproj first.")
+  root <- parent
+}
+stopifnot(all(vapply(c("DBI", "duckdb", "knitr"), requireNamespace,
+                    logical(1), quietly = TRUE)))
+report <- function(name) read.csv(file.path(root, "output", paste0(name, "_2026Q3.csv")),
+                                  stringsAsFactors = FALSE, check.names = FALSE)
+fmt <- function(x) format(as.numeric(x), big.mark = ",", scientific = FALSE, trim = TRUE)
+percent <- function(x) sprintf("%.2f%%", 100 * x)
+manifest <- report("pv_reproducibility_manifest")
+audit <- report("pv_reproducibility_checks")
+csv_audit <- report("pv_reproducibility_csv_checks")
+cohort_audit <- report("pv_reproducibility_cohort_checks")
+environment <- report("pv_reproducibility_environment")
+stopifnot(nrow(manifest) == 44, !anyDuplicated(manifest$file),
+          nrow(audit) == 297, all(audit$passed), all(audit$violations == 0),
+          nrow(csv_audit) == 20, all(csv_audit$passed),
+          all(csv_audit$missing_rows == 0), all(csv_audit$extra_rows == 0),
+          nrow(cohort_audit) == 5, all(cohort_audit$passed),
+          sum(cohort_audit$observed_pairs) == 2282404)
+protected <- file.path(root, c("database/fda_2026q3.duckdb", "database/fda_2026q3_clean.duckdb",
+  "database/fda_2026q3_analysis.duckdb", "database/fda_2026q3_sensitivity.duckdb",
+  "docs/statistical_analysis_protocol_2026Q3.md"))
+expected_md5 <- c("37f79e82afb2e56f1658a576053717c5", "ef9226e959b9c5e44c810675e8181d6a",
+  "6bc39a3f296a58668b1931b273b22887", "0438258957a5e96e8f2e86a4ed0cfb86",
+  "f497602f2ef84c2721dcb5816bff93da")
+check_protected <- function() {
+  stopifnot(all(file.exists(protected)), !any(file.exists(paste0(protected[1:4], ".wal"))),
+            identical(unname(tools::md5sum(protected)), expected_md5))
+}
+check_protected()
+manifest_paths <- file.path(root, manifest$file)
+stopifnot(all(file.exists(manifest_paths)),
+          identical(unname(tools::md5sum(manifest_paths)), as.character(manifest$md5)))
+# Query only aggregate data from the audited databases. Never write to them.
+load_results <- function() {
+  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  lit <- function(p) as.character(DBI::dbQuoteString(con, p))
+  DBI::dbExecute(con, paste0("ATTACH ", lit(protected[3]), " AS base_src (READ_ONLY)"))
+  DBI::dbExecute(con, paste0("ATTACH ", lit(protected[4]), " AS sens_src (READ_ONLY)"))
+  q <- function(sql) DBI::dbGetQuery(con, sql)
+  list(
+    cohorts = q("SELECT * FROM sens_src.main.pv_sensitivity_cohort_summary"),
+    screening = q("SELECT * FROM base_src.main.pv_ps_screening_summary ORDER BY drug_event_pairs DESC"),
+    comparisons = q("SELECT * FROM sens_src.main.pv_sensitivity_comparison_summary"),
+    stability = q("SELECT * FROM sens_src.main.pv_sensitivity_stability_summary ORDER BY scenarios_retained"),
+    outcomes = q("SELECT outcome_code,outcome_label,outcome_cases,percent_all_cohort_cases FROM base_src.main.pv_outcome_code_frequency WHERE cohort='ALL_CLEAN' ORDER BY outcome_cases DESC"),
+    coverage = q("SELECT COUNT(*) AS retained_cases, COUNT(*) FILTER(WHERE has_reported_serious_outcome) AS with_reported_outcome, COUNT(*) FILTER(WHERE NOT has_reported_serious_outcome) AS without_outcome_code FROM base_src.main.pv_case_safety"),
+    example = q("SELECT 'PS' AS cohort,a,b,c,d,n,ror,ror_lower95,ror_upper95,prr,screening_status FROM base_src.main.pv_ps_disproportionality WHERE ingredient_label='DUPILUMAB' AND reaction_pt='PRURITUS' UNION ALL SELECT cohort,a,b,c,d,n,ror,ror_lower95,ror_upper95,prr,screening_status FROM sens_src.main.pv_sensitivity_results WHERE ingredient_label='DUPILUMAB' AND reaction_pt='PRURITUS'"),
+    totals = q("SELECT COUNT(*) AS observed, COUNT(*) FILTER(WHERE ror_flag) AS ror_flagged, COUNT(*) FILTER(WHERE prr_flag) AS prr_flagged, COUNT(*) FILTER(WHERE ror_flag AND prr_flag) AS both, COUNT(*) FILTER(WHERE has_zero_cell) AS zero_cells, COUNT(*) FILTER(WHERE a>=3 AND NOT has_zero_cell) AS eligible FROM base_src.main.pv_ps_disproportionality")
+  )
+}
+r <- load_results()
+check_protected()
+order_cohort <- c("PS", "PS_MATCHED", "PS_SS", "PS_EXCLUDE_NO_AE_ONLY", "PS_SS_EXCLUDE_NO_AE_ONLY")
+coh <- r$cohorts[match(order_cohort, r$cohorts$cohort), ]
+short <- c("PS", "PS matched", "PS + SS", "PS excl. no-event only", "PS + SS excl. no-event only")
+stopifnot(identical(as.character(coh$cohort), order_cohort),
+  identical(as.numeric(coh$population_cases), c(421330,421329,421329,420959,420958)),
+  identical(as.numeric(coh$both_criteria_pairs), c(47896,47895,185932,47898,185912)),
+  sum(coh$observed_pairs) == 2282404,
+  r$coverage$retained_cases == 421401, r$coverage$with_reported_outcome == 220001,
+  r$coverage$without_outcome_code == 201400, r$totals$observed == 335326,
+  r$totals$both == 47896, r$totals$ror_flagged == 51859,
+  r$totals$prr_flagged == 47896, r$totals$zero_cells == 4940,
+  nrow(r$example) == 5, all(r$example$screening_status == "BOTH_CRITERIA"),
+  nrow(r$comparisons) == 5, sum(r$stability$primary_flagged_pairs) == 47896)
+stable <- as.numeric(r$stability$primary_flagged_pairs[r$stability$scenarios_retained == 4])
+stopifnot(length(stable) == 1, stable == 45876)
+example <- r$example[match(order_cohort, r$example$cohort), ]
+stopifnot(example$a[1] == 7613, abs(example$ror[1] - 11.406596) < 1e-5)
+knitr::opts_chunk$set(dpi = 150, fig.align = "center")
+```
+
+<!-- author-contact:start -->
+**Corresponding author:** Ruslan Kurmashev, MD, MSc
+
+**Email:** [ruslankurmasev0@gmail.com](mailto:ruslankurmasev0@gmail.com)
+
+**ORCID:** [0009-0006-7588-5319](https://orcid.org/0009-0006-7588-5319)
+<!-- author-contact:end -->
+
+# Abstract {.unnumbered}
+
+**Background:** Spontaneous reporting databases support hypothesis generation in post-marketing surveillance, but their use requires explicit data-quality controls and careful interpretation.
+
+**Objective:** Develop and computationally audit a case-based workflow for identifying signals of disproportionate reporting (SDRs) and assessing sensitivity to alternative reporting-cohort definitions.
+
+**Methods:** A single FDA FAERS quarterly extract (2026 Q3) was imported into DuckDB using R, cleaned and standardized. Reporting odds ratios (ROR), log-Wald 95% confidence intervals (CI), proportional reporting ratios (PRR) and Yates-corrected chi-square statistics were calculated for observed ingredient-label/PT-label combinations. The primary analysis used complete primary-suspect (PS) reports. Four additional scenarios examined the effect of secondary-suspect (SS) inclusion, matched denominators and exclusion of reports containing only `NO ADVERSE EVENT`. Independent reconstruction of contingency tables, metric recalculation and export reconciliation were performed.
+
+**Results:** The retained extract contained `r fmt(r$coverage$retained_cases)` unique case identifiers. Among `r fmt(coh$population_cases[1])` primary-analysis cases, `r fmt(r$totals$observed)` observed combinations were evaluated and `r fmt(r$totals$both)` met both screening criteria. Of these, `r fmt(stable)` (`r percent(stable/r$totals$both)`) retained both flags in all four sensitivity scenarios. Adding SS in the matched population substantially expanded the flagged set. The computational audit covered `r fmt(sum(cohort_audit$observed_pairs))` pair-scenario rows, all `r nrow(audit)` audit checks and `r nrow(csv_audit)` CSV content comparisons passed.
+
+**Conclusions:** The workflow provides a transparent, internally verified exploratory screening process. The high retention of primary flags coexisted with marked expansion of the flagged set under a broader role definition. Further clinical assessment, external evidence and independent rebuilds are necessary before clinical or regulatory use.
+
+**Keywords:** pharmacovigilance, FAERS, disproportionality, ROR, PRR, data quality, sensitivity analysis, reproducibility, R, DuckDB.
+
+# Introduction
+
+Spontaneous reports capture suspected events associated with medicinal products and provide a basis for post-marketing hypothesis generation. Data mining can support prioritization of combinations for further assessment, but cannot replace clinical evaluation [1–5]. ROR and PRR quantify disproportionate reporting within a defined database, not the probability of an event among exposed patients [2,3].
+
+This study emphasizes a transparent data engineering pipeline, explicit case-level counting and evaluation of the sensitivity of screening results to alternative role and cohort definitions. Reporting is informed by the READUS-PV recommendations [4,5], formal item-by-item compliance has not been assessed.
+
+# Materials and methods
+
+## Data source and study design
+
+Retrospective, exploratory database-wide analysis of the FDA FAERS ASCII quarterly extract for July–September 2026. Quarterly files are noncumulative reporting extracts [1], not a population cohort of events occurring during that quarter. Source documentation included `ASC_NTS.pdf`, `Readme.pdf`, `FAQs.pdf` and the domain-specific quarterly summaries. Source archive MD5: `327b8529e344ec5222b6bc359059ba61` (local integrity fingerprint, not independent verification of publisher authenticity).
+
+The data comprised seven relational domains: DEMO (case/report information), DRUG, REAC, OUTC, RPSR, THER and INDI. The unit of analysis was the retained CASEID, not a confirmed unique patient. The analysis did not infer a clinical relationship between a particular drug and event simply from report-level co-occurrence.
+
+## ETL, data quality and cleaning
+
+All 66 original fields were imported as character data to preserve supplied values. Import checks reconciled seven domain counts and fourteen selected missing-value counts with the quarterly summaries. Original databases and derived layers were kept separately. Deleted cases were excluded, superseded versions were removed within the available extract, and orphan child records were excluded. Repeated source rows were preserved, analytical case-label associations were deduplicated separately. Repeated drug sequences were not assumed to be errors.
+
+Table 1 summarizes the import and cleaning reconciliation across the seven relational domains, using the recorded data-processing counts.
+
+```{r}
+#| label: tbl-cleaning
+#| tbl-cap: "Source and retained relational records by domain."
+cleaning <- data.frame(Domain=c("DEMO","DRUG","REAC","OUTC","RPSR","THER","INDI"),
+  Imported=c(421404,1582986,1362203,287715,10055,334474,1073897),
+  Retained=c(421401,1582966,1362195,287712,10055,334466,1073886))
+cleaning$Excluded <- cleaning$Imported-cleaning$Retained
+cleaning <- rbind(cleaning, data.frame(Domain="Total", Imported=sum(cleaning$Imported),
+  Retained=sum(cleaning$Retained), Excluded=sum(cleaning$Excluded)))
+stopifnot(tail(cleaning$Excluded,1)==53)
+knitr::kable(cleaning, format.args=list(big.mark=","))
+```
+
+Of the 53 excluded relational rows, 27 were attributable to the supplied deletion list, 17 to superseded report versions and 9 to orphan linkage. These counts describe rows across domains, not 53 patients. Residual duplicates across distinct CASEIDs were not clinically adjudicated.
+
+## Standardization and analytical associations
+
+Drug and reaction labels were normalized for text case and whitespace. No external ingredient or MedDRA dictionary mapping, combination-product splitting, or missing-ingredient imputation was performed. Normalized reported strings are therefore not necessarily unique pharmacological entities or independently validated PT concepts. Age and weight were converted where units and values permitted, missing or flagged values were not imputed. Dates were interpreted according to reported precision. These demographic variables were not used for adjustment in the primary screen.
+
+A case-drug association retained the PS/SS role indicators and source multiplicity. A case-PT association represented a unique CASEID/PT string. OUTC codes were analyzed separately from REAC terms. Absence of an OUTC code was not equated with non-seriousness, a DE outcome and the PT `DEATH` were not treated as interchangeable.
+
+## Cohort definitions and comparator
+
+Protocol version 1.0 was defined on 14 December 2026 at 20:44:55 UTC, after descriptive exploration and before real-data ROR/PRR calculations. It was not prospectively registered. The primary population required a reported PS ingredient and complete PS ingredient information. This strict policy did not apply the first-listed-drug fallback described in the supplied FDA FAQ for reports lacking PS. The broader role population additionally required complete SS ingredient information where SS was reported. Each PS-eligible case in this extract had one distinct PS ingredient label. Reports may contain multiple suspect labels in PS+SS analyses.
+
+The term `NO ADVERSE EVENT` was excluded as a target PT but its reports remained in the primary denominator. The no-event-only sensitivity scenarios excluded reports with that term and no other PT. Other nonclinical PT labels, such as medication-use and product-quality concepts, were retained in the broad exploratory screen.
+
+```{r}
+#| label: tbl-cohorts
+#| tbl-cap: "Analysis populations and role sets."
+z <- coh[,c("cohort","population_cases","role_set","drug_labels","target_pt_labels")]
+names(z) <- c("Scenario","Cases","Role set","Ingredient labels","Target PT labels")
+knitr::kable(z, format.args=list(big.mark=","))
+```
+
+For each target ingredient and target PT, $a$ counts cases containing both, $b$ contains the target ingredient but not the target PT, $c$ contains the target PT but not the target ingredient in the analyzed role set, and $d$ contains neither. Thus $N=a+b+c+d$. Ingredient absence in this role set does not establish clinical non-exposure. Case counts, not drug or reaction row counts, define the margins. Only observed combinations ($a>0$) were materialized.
+
+## Statistical measures and screening rules
+
+$$ROR=\frac{ad}{bc},\qquad PRR=\frac{a/(a+b)}{c/(c+d)}.$$
+
+$$CI_{95\%}=\exp\left[\log(ROR)\pm1.96\sqrt{1/a+1/b+1/c+1/d}\right].$$
+
+Pearson chi-square with Yates continuity correction was used for the PRR screen. The thresholds adapt established disproportionality screening approaches [2,3] as specified in the statistical analysis protocol:
+
+- ROR flag: at least three joint reports and lower 95% CI greater than 1.
+- PRR flag: at least three joint reports, PRR at least 2, and corrected chi-square at least 4.
+- Both criteria: both flags satisfied. If any cell was zero, no automated estimate or flag was assigned (`REVIEW_ZERO_CELL`).
+
+No multiplicity-controlled confirmatory inference was attempted. Agreement between ROR and PRR is not independent clinical confirmation. Confidence intervals are nominal, not multiplicity-adjusted.
+
+## Sensitivity analysis and computational audit
+
+Five comparisons were performed using the four additional scenarios and the primary analysis. For each scenario all margins and joint counts were recalculated. Flag retention is the fraction of the original flagged set also flagged in the comparator, Jaccard similarity is intersection divided by union. Ratios of ROR and PRR summarize retained pairs only. The intersection across all four additional scenarios was also evaluated. These scenarios share data and are not independent replications.
+
+The computational audit independently reconstructed contingency counts from standardized records, recalculated all observed-pair metrics using R and compared aggregate exports to their database tables. The numerical tolerance was $10^{-8}$ and the flag-boundary tolerance $10^{-12}$. Exact key/count and category checks were also performed. File-level provenance was recorded, this is an independent computational audit of the available processed inputs, not a clean-room rerun from the original archive.
+
+# Results
+
+## Reported seriousness outcomes
+
+Of `r fmt(r$coverage$retained_cases)` retained case identifiers, `r fmt(r$coverage$with_reported_outcome)` (`r percent(r$coverage$with_reported_outcome/r$coverage$retained_cases)`) had at least one reported OUTC code, `r fmt(r$coverage$without_outcome_code)` lacked a code. Multiple outcome codes may occur in one report.
+
+```{r}
+#| label: tbl-outcomes
+#| tbl-cap: "Reported outcome codes in all retained cases; categories overlap."
+z <- r$outcomes
+z$percent_all_cohort_cases <- sprintf("%.2f",z$percent_all_cohort_cases)
+names(z) <- c("Code","Outcome","Cases","Percent of retained cases")
+knitr::kable(z,format.args=list(big.mark=","))
+```
+
+## Primary disproportionality screen
+
+The primary analysis evaluated `r fmt(r$totals$observed)` observed combinations from `r fmt(coh$drug_labels[1])` reported ingredient labels and `r fmt(coh$target_pt_labels[1])` target PT labels. Of these, `r fmt(r$totals$eligible)` were eligible for automated screening (positive cells and at least three joint reports). Both criteria were met by `r fmt(r$totals$both)` combinations (`r percent(r$totals$both/r$totals$observed)` of observed pairs, `r percent(r$totals$both/r$totals$eligible)` of screening-eligible pairs). The ROR flag was met by `r fmt(r$totals$ror_flagged)` pairs and the PRR flag by `r fmt(r$totals$prr_flagged)`. There were `r fmt(r$totals$zero_cells)` observed pairs with zero cells, retained for review without automatic flags.
+
+```{r}
+#| label: tbl-screening
+#| tbl-cap: "Primary screening status distribution."
+z <- r$screening[,c("screening_status","drug_event_pairs","percent_observed_pairs")]
+z$percent_observed_pairs <- sprintf("%.2f",z$percent_observed_pairs)
+names(z) <- c("Status","Observed pairs","Percent")
+knitr::kable(z,format.args=list(big.mark=","))
+```
+
+The screened set includes sparse counts, clinical symptoms, indications and product-use concepts. A high count of flags is a workload for further prioritization, not a count of newly established adverse reactions.
+
+# Sensitivity assessment
+
+```{r}
+#| label: tbl-sensitivity
+#| tbl-cap: "Observed combinations and pairs meeting both criteria by scenario."
+z <- coh[,c("cohort","population_cases","observed_pairs","both_criteria_pairs")]
+names(z) <- c("Scenario","Cases","Observed pairs","Both criteria")
+knitr::kable(z,format.args=list(big.mark=","))
+```
+
+```{r}
+#| label: fig-screening
+#| fig-cap: "Observed pairs satisfying both screening criteria. Counts reflect distinct ingredient-label/PT-label combinations per scenario."
+par(mar=c(4.5,13,1,2), las=1)
+x <- rev(as.numeric(coh$both_criteria_pairs))
+y <- barplot(x,names.arg=rev(short),horiz=TRUE,col="#42789A",border=NA,
+  xlim=c(0,max(x)*1.20),xlab="Pairs meeting both criteria",cex.names=.88)
+text(x,y,labels=fmt(x),pos=4,cex=.85)
+```
+
+```{r}
+#| label: tbl-comparisons
+#| tbl-cap: "Pair-set comparisons; retention and Jaccard are distinct measures."
+z <- r$comparisons[,c("from_cohort","to_cohort","retained","lost","gained","retention_percent","jaccard")]
+z$retention_percent <- sprintf("%.5f",z$retention_percent)
+z$jaccard <- sprintf("%.6f",z$jaccard)
+names(z) <- c("From","To","Retained","Lost","Gained","Retention (%)","Jaccard")
+knitr::kable(z,format.args=list(big.mark=","))
+```
+
+Excluding the one case necessary for matching had negligible effect (one lost flag). In the matched role comparison, adding SS retained 45,892 of 47,895 initial flags (95.82%), while adding 140,040 and losing 2,003. Jaccard similarity was 0.244191. Thus a high retention fraction and a low Jaccard similarity coexist because the comparator flagged set is substantially larger. Excluding no-event-only reports produced small changes in flagged sets in both role definitions.
+
+Of the `r fmt(r$totals$both)` primary pairs, `r fmt(stable)` (`r percent(stable/r$totals$both)`) met both criteria in all four additional scenarios. The remaining 2,020 pairs were scenario-dependent. Stability here is conditional on the selected definitions, not proof of clinical significance.
+
+```{r}
+#| label: fig-stability
+#| fig-cap: "Number of additional scenarios retaining both primary flags. Zero retained scenarios had no pairs."
+counts <- numeric(5)
+counts[as.integer(r$stability$scenarios_retained)+1L] <- as.numeric(r$stability$primary_flagged_pairs)
+par(mar=c(5,8,1,1),las=1,mgp=c(5.5,1,0))
+y <- barplot(counts,names.arg=0:4,col=c(rep("#A7B5C0",4),"#447F72"),border=NA,
+  ylim=c(0,max(counts)*1.14),xlab="Additional scenarios retaining both criteria",ylab="Primary flagged pairs")
+text(y,counts,labels=fmt(counts),pos=3,cex=.85)
+```
+
+## Illustrative pair: DUPILUMAB / PRURITUS
+
+This pair was selected for illustrative analysis after descriptive exploration rather than as a prespecified clinical hypothesis. All five scenarios met both screening criteria. The primary ROR was `r sprintf('%.3f',example$ror[1])` (95% CI `r sprintf('%.3f',example$ror_lower95[1])`–`r sprintf('%.3f',example$ror_upper95[1])`), based on `r fmt(example$a[1])` joint reports. This example does not establish whether the recorded symptom was a treatment effect, underlying disease manifestation or another reporting phenomenon.
+
+```{r}
+#| label: fig-example
+#| fig-cap: "ROR and nominal 95% log-Wald confidence intervals for the illustrative reported-label pair across five scenarios."
+par(mar=c(4.5,13,1,1),las=1)
+plot(example$ror,5:1,log="x",xlim=c(1,max(example$ror_upper95)*1.25),ylim=c(.5,5.5),
+  yaxt="n",xlab="Reporting odds ratio (95% CI)",ylab="",pch=15,col="#285E7C")
+axis(2,at=5:1,labels=short,las=1,cex.axis=.85)
+abline(v=1,lty=2,col="grey60")
+segments(example$ror_lower95,5:1,example$ror_upper95,5:1,col="#285E7C",lwd=2)
+```
+
+```{r}
+#| label: tbl-example
+#| tbl-cap: "Contingency cells and estimates for the illustrative pair."
+z <- example[,c("cohort","n","a","b","c","d","ror","ror_lower95","ror_upper95","prr")]
+names(z) <- c("Scenario","N","a","b","c","d","ROR","CI lower","CI upper","PRR")
+knitr::kable(z,digits=3,format.args=list(big.mark=","))
+```
+
+# Computational validation and reproducibility
+
+All `r nrow(audit)` computational audit checks passed. All `r nrow(csv_audit)` audited CSV exports matched the saved database content. All five cohort reconstructions and five independent set comparisons passed. No flag-boundary rounding discrepancies were recorded. The audited total of `r fmt(sum(cohort_audit$observed_pairs))` rows counts pair-scenario records, not distinct drug-event pairs or patients. The 44 files recorded in the reproducibility manifest matched their recorded MD5 fingerprints.
+
+```{r}
+#| label: tbl-audit
+#| tbl-cap: "Computational validation checks by scope."
+z <- aggregate(as.integer(audit$passed),list(Scope=audit$scope),sum)
+names(z)[2] <- "Passed"
+z$Total <- as.integer(table(audit$scope)[z$Scope])
+knitr::kable(z)
+```
+
+Data provenance was maintained through source checksums, versioned analytical outputs and exact record-level reconciliation. Eleven additional content comparisons verified the analytical inputs against the standardized and retained source records. Primary and sensitivity results were stored in separate databases, preserving the primary analysis throughout scenario comparisons. The statistical analysis protocol remained unchanged.
+
+# Interactive dashboard
+
+An interactive pharmacovigilance analytics dashboard was developed using R Shiny and DuckDB to support exploration of the disproportionality screening results, comparison of analytical scenarios and inspection of data quality. The application integrates six modules: Overview, Signal Explorer, Pair Analysis, Sensitivity, Data Quality and Methodology.
+
+The Signal Explorer provides case-based filtering by reported ingredient, preferred term (PT), analytical scenario and statistical screening criteria. Pair-level analysis presents the underlying $2\times2$ contingency tables, reporting odds ratios with nominal 95% confidence intervals, proportional reporting ratios and scenario-specific forest plots. The sensitivity module summarizes screening-flag retention, transitions between scenarios and Jaccard similarity, while the data quality module presents the computational validation results and provenance information.
+
+The application retrieves aggregate results from DuckDB through read-only database connections and provides functionality for exporting filtered analytical records in CSV format. This architecture separates analytical computation from interactive exploration and preserves the underlying data and statistical results. The dashboard supports research-oriented hypothesis generation and prioritization of combinations for further pharmacovigilance assessment.
+
+# Discussion
+
+The principal contribution is a traceable database-wide analytical workflow and a quantitative assessment of the consequences of changing suspect-role definitions. The near-invariance of the no-event-only sensitivity comparison contrasts with the pronounced expansion in the PS+SS screen. That expansion is consistent with the broader set of report-level drug associations and different comparator margins, it should not be read as a change in patient-level risk.
+
+Case-based deduplication prevents repeated source rows from mechanically inflating a given joint count. However, the presence of multiple suspect drugs, overlapping symptoms and indications, report follow-ups and reporting incentives can still affect disproportionality. For example, the primary screening output included DUPILUMAB / DERMATITIS ATOPIC and medication administration concepts. These may reflect indication-related or product-use reporting rather than adverse reactions attributable to the product. Clinical review should examine indication, timing, competing causes, expectedness, duplicates, narrative information where available, and external evidence.
+
+The large number of screening flags and the number of sparse pairs argue against treating nominal confidence limits as confirmatory tests. Future extensions should evaluate prespecified clinical phenotypes, temporal and external robustness, indication-aware comparators, additional demographic stratification where supported, and the implications of zero-cell handling and multiplicity. These are future analyses, not results of this report.
+
+# Limitations
+
+- One noncumulative quarterly reporting extract, no longitudinal case reconciliation beyond that extract and no temporal replication.
+- Voluntary and mandatory spontaneous reporting processes are subject to under-reporting, stimulated reporting, confounding, selective reporting and variable completeness [1,5,6].
+- CASEID is not a validated unique patient identifier, residual duplicates can exist across case identifiers.
+- Reported suspect roles and labels are not confirmed exposure or adjudicated causality. No independent dictionary validation was performed, combination products remained intact.
+- The broad screen contains nonclinical and indication-related PT labels, the illustrative pair was selected after descriptive exploration.
+- No population exposure denominator, incidence estimate, relative clinical risk or adjustment for demographic and indication confounding. Missing OUTC does not establish non-seriousness.
+- Zero-cell pairs were reviewed separately rather than estimated, unobserved combinations were not screened. Multiplicity-controlled inference was not performed.
+- Sensitivity scenarios overlap and do not provide independent validation of clinical signals. Full clean-room rebuild, cross-platform replication, clinical validation and regulatory suitability evaluation remain unperformed.
+- The dashboard operates locally, formal acceptance testing of filtering and CSV export has not been documented.
+
+# Conclusion
+
+A case-based R/DuckDB pipeline processed the 2026 Q3 extract and produced an auditable disproportionality screen, sensitivity comparisons and an interactive dashboard. The independent audit covered all five scenarios and their aggregate exports. Primary flag retention was 95.78% across the four additional scenarios, whereas including SS substantially expanded the flagged set. These results establish computational consistency and sensitivity to selected analytical decisions, not drug safety conclusions. The workflow supports transparent hypothesis generation and future clinical review.
+
+# References {.unnumbered}
+
+1. US Food and Drug Administration. [FDA Adverse Event Monitoring System (AEMS) Latest Quarterly Data Files — FAERS quarterly extracts](https://www.fda.gov/drugs/fda-adverse-event-monitoring-system-aems/fda-adverse-event-monitoring-system-aems-latest-quarterly-data-files). Source documentation accompanying the 2026 Q3 extract: ASC_NTS, Readme and FAQs.
+2. Evans SJW, Waller PC, Davis S. Use of proportional reporting ratios (PRRs) for signal generation from spontaneous adverse drug reaction reports. *Pharmacoepidemiol Drug Saf.* 2001;10:483–486. [doi:10.1002/pds.677](https://doi.org/10.1002/pds.677).
+3. van Puijenbroek EP, et al. A comparison of measures of disproportionality for signal detection in spontaneous reporting systems for adverse drug reactions. *Pharmacoepidemiol Drug Saf.* 2002;11:3–10. [doi:10.1002/pds.668](https://doi.org/10.1002/pds.668).
+4. Fusaroli M, et al. The Reporting of a Disproportionality Analysis for Drug Safety Signal Detection Using Individual Case Safety Reports in PharmacoVigilance (READUS-PV): Development and Statement. *Drug Saf.* 2024;47(6):575–584. [doi:10.1007/s40264-024-01421-9](https://doi.org/10.1007/s40264-024-01421-9).
+5. Fusaroli M, et al. The REporting of A Disproportionality Analysis for DrUg Safety Signal Detection Using Individual Case Safety Reports in PharmacoVigilance (READUS-PV): Explanation and Elaboration. *Drug Saf.* 2024;47:585–599. [doi:10.1007/s40264-024-01423-7](https://doi.org/10.1007/s40264-024-01423-7).
+6. US Food and Drug Administration. [Understanding CDER's Postmarket Safety Surveillance Programs and Public Data](https://www.fda.gov/drugs/cder-conversations/understanding-cders-postmarket-safety-surveillance-programs-and-public-data).
+
+# Data Availability and Declarations {.unnumbered}
+
+**Data Availability**
+
+The data used in this study are publicly available through the U.S. Food and Drug Administration (FDA) quarterly FAERS data extracts. The analysis was conducted using the 2026 Q3 dataset.
+
+**Code Availability**
+
+The analytical source code, statistical analysis protocol, data-processing scripts, computational validation materials, and interactive dashboard are maintained as part of the research repository.
+
+**Funding**
+
+This research received no external funding from public, commercial, or not-for-profit organizations.
+
+**Conflict of Interest**
+
+The author declares no financial or non-financial conflicts of interest relevant to this study.
+
+**Author Contributions**
+
+Ruslan Kurmashev, MD, MSc: Conceptualization, methodology, software, investigation, data curation, formal analysis, validation, visualization, writing - original draft, and writing - review and editing.
+
+**Ethics Statement**
+
+This study involved secondary analysis of publicly available spontaneous reporting data. No participants were recruited, and no direct patient contact occurred. No formal ethics approval or exemption is claimed.
+
+**Consent to Participate**
+
+Not applicable.
+
+**Consent for Publication**
+
+Not applicable.
+
+**Research Independence**
+
+This research was conducted independently of the U.S. Food and Drug Administration and does not represent an official regulatory assessment.
+
+**Reproducibility materials:** `docs/statistical_analysis_protocol_2026Q3.md`, `scripts/`, `dashboard/app.R`, `output/pv_recovery_*`, `output/pv_ps_*`, `output/pv_sensitivity_*`, and `output/pv_reproducibility_*`. The accompanying analytical records contain source reconciliation and standardization rules. Table 9 documents the computational environment used for the independent audit.
+
+```{r}
+#| label: tbl-environment
+knitr::kable(data.frame(Parameter=names(environment),Value=vapply(environment,function(x)as.character(x[1]),character(1))), row.names=FALSE)
+```
+
+```{r}
+#| label: tbl-integrity
+#| tbl-cap: "Protected input fingerprints confirmed at report generation."
+check_protected()
+knitr::kable(data.frame(File=basename(protected),MD5=expected_md5))
+```

@@ -1,0 +1,65 @@
+# R session and IDE files
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Renviron
+.Renviron.*
+!.Renviron.example
+
+# Local R libraries and caches
+renv/library/
+renv/staging/
+renv/cache/
+renv/sandbox/
+renv/python/
+renv/local/
+
+# Raw and intermediate datasets
+/data/*
+!/data/.gitkeep
+
+# Generated databases
+/database/*
+!/database/.gitkeep
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+*.db
+
+# Large generated analytical tables
+/output/pv_ps_disproportionality_*.csv
+/output/pv_sensitivity_flag_transitions_*.csv
+
+# Archives
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.swp
+*.log
+~$*
+
+# Quarto generated caches
+.quarto/
+*_cache/
+_freeze/
+
+# Credentials and private configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "FDA Pharmacovigilance"
+type: software
+authors:
+  - family-names: Kurmashev
+    given-names: Ruslan
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/Ruslan-Kurmashev/FDA-Pharmacovigilance"
+abstract: >-
+  An open-source computational pharmacovigilance workflow for
+  post-marketing drug safety surveillance using FDA FAERS data,
+  incorporating data quality assessment, clinical and drug
+  standardisation, disproportionality analysis, sensitivity
+  analysis and reproducible research.
+keywords:
+  - pharmacovigilance
+  - FAERS
+  - drug safety
+  - disproportionality analysis
+  - adverse drug reactions
+  - biomedical data science
+  - reproducible research
+  - R
+  - DuckDB
